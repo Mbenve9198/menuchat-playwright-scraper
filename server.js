@@ -17,6 +17,39 @@ app.use((req, res, next) => {
 
 app.get('/health', (_, res) => res.json({ ok: true }));
 
+// Debug: see raw page text for a URL
+app.post('/debug', async (req, res) => {
+  const { url } = req.body;
+  let browser;
+  try {
+    browser = await firefox.launch({ headless: true });
+    const context = await browser.newContext({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      viewport: { width: 1280, height: 900 },
+    });
+    const page = await context.newPage();
+    await page.goto(url, { waitUntil: 'load', timeout: 45000 });
+    try {
+      await page.waitForFunction(
+        () => document.body.innerText.length > 200,
+        { timeout: 12000 }
+      );
+    } catch (_) {}
+    await page.waitForTimeout(4000);
+    const text = await page.evaluate(() => document.body.innerText);
+    const html = await page.evaluate(() => document.body.innerHTML.slice(0, 3000));
+    const allBtns = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('button, [role="tab"], [class*="tab"], [class*="macro"]'))
+        .map(e => ({ tag: e.tagName, cls: e.className?.slice(0,60), text: e.innerText?.slice(0,30) }))
+    );
+    await browser.close();
+    res.json({ textLength: text.length, text: text.slice(0, 3000), htmlSnippet: html, buttons: allBtns.slice(0, 20) });
+  } catch (err) {
+    if (browser) await browser.close().catch(() => {});
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/scrape', async (req, res) => {
   const { url, max_categories = 10 } = req.body;
   if (!url) return res.status(400).json({ error: 'url required' });
