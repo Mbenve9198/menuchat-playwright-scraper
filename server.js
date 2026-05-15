@@ -38,7 +38,7 @@ app.post('/scrape', async (req, res) => {
 
     const page = await context.newPage();
 
-    await page.goto(url, { waitUntil: 'networkidle', timeout: 45000 });
+    await page.goto(url, { waitUntil: 'load', timeout: 45000 });
     await page.waitForTimeout(wait_ms);
 
     // ── Find category navigation elements ──────────────────────────
