@@ -7,7 +7,6 @@ app.use(express.json());
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.SCRAPER_API_KEY || '';
 
-// ── Auth middleware ──────────────────────────────────────────────────
 app.use((req, res, next) => {
   if (req.path === '/health') return next();
   if (API_KEY && req.headers['x-api-key'] !== API_KEY) {
@@ -18,98 +17,143 @@ app.use((req, res, next) => {
 
 app.get('/health', (_, res) => res.json({ ok: true }));
 
-// ── Main scrape endpoint ─────────────────────────────────────────────
 app.post('/scrape', async (req, res) => {
-  const { url, max_categories = 10, wait_ms = 3000 } = req.body;
+  const { url, max_categories = 10 } = req.body;
   if (!url) return res.status(400).json({ error: 'url required' });
 
   let browser;
   try {
-    browser = await firefox.launch({
-      headless: true,
-      args: ['--no-sandbox', '--disable-setuid-sandbox'],
-    });
-
+    browser = await firefox.launch({ headless: true });
     const context = await browser.newContext({
       userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
       viewport: { width: 1280, height: 900 },
       locale: 'it-IT',
     });
-
     const page = await context.newPage();
 
+    // Load page — don't wait for networkidle (Firebase keeps polling)
     await page.goto(url, { waitUntil: 'load', timeout: 45000 });
-    await page.waitForTimeout(wait_ms);
 
-    // ── Find category navigation elements ──────────────────────────
+    // Wait for actual content: look for price pattern or known menu elements
+    try {
+      await page.waitForFunction(
+        () => document.body.innerText.includes('€') || document.body.innerText.length > 500,
+        { timeout: 15000 }
+      );
+    } catch (_) { /* proceed anyway */ }
+
+    // Extra wait for async rendering
+    await page.waitForTimeout(3000);
+
+    // ── Get raw page text to understand structure ──
+    const rawText = await page.evaluate(() => document.body.innerText);
+    console.log(`Page loaded: ${rawText.length} chars, url=${url}`);
+    console.log('First 500:', rawText.slice(0, 500));
+
+    // ── Find nav/tab elements ──
     const navCandidates = await page.evaluate(() => {
-      const results = [];
       const seen = new Set();
+      const results = [];
 
-      // Cast wide net: look for elements that look like category tabs
-      const selectors = [
-        '[class*="macro"]', '[class*="categ"]', '[class*="tab"]:not(input)',
-        '[class*="nav"] button', '[class*="nav"] li', '[class*="menu"] li',
-        'nav button', 'nav a', 'nav li',
-      ];
+      // Cast very wide net
+      const all = document.querySelectorAll('button, [role="tab"], [role="listitem"], li, a, div, span');
+      for (const el of all) {
+        const text = (el.innerText || '').trim();
+        if (!text || text.length < 2 || text.length > 40) continue;
+        if (seen.has(text)) continue;
 
-      for (const sel of selectors) {
-        document.querySelectorAll(sel).forEach(el => {
-          const text = el.innerText?.trim();
-          if (!text || text.length < 2 || text.length > 50) return;
-          if (seen.has(text)) return;
-          seen.add(text);
+        // Skip if has children with text (composite element)
+        const directText = Array.from(el.childNodes)
+          .filter(n => n.nodeType === 3)
+          .map(n => n.textContent.trim())
+          .join('');
+        if (!directText && el.children.length > 2) continue;
 
-          // Generate a stable selector
-          const id = el.id ? `#${el.id}` : null;
-          const cls = el.className && typeof el.className === 'string'
-            ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.')
-            : null;
+        // Must be clickable or look like a nav item
+        const cls = (el.className || '').toLowerCase();
+        const tag = el.tagName.toLowerCase();
+        const isNavLike =
+          tag === 'button' ||
+          cls.includes('tab') || cls.includes('macro') || cls.includes('categ') ||
+          cls.includes('nav') || cls.includes('item') || cls.includes('pill') ||
+          el.getAttribute('role') === 'tab';
 
-          results.push({ text, selector: id || cls || sel, tag: el.tagName.toLowerCase() });
-        });
-        if (results.length > 0) break;
+        if (!isNavLike && tag !== 'button') continue;
+        seen.add(text);
+
+        // Get a selector
+        const id = el.id ? `#${el.id}` : null;
+        const dataAttrs = Array.from(el.attributes)
+          .filter(a => a.name.startsWith('data-'))
+          .map(a => `[${a.name}="${a.value}"]`)[0];
+        const clsSel = cls ? '.' + cls.trim().split(/\s+/)[0] : null;
+        const sel = id || dataAttrs || clsSel || tag;
+
+        results.push({ text, sel, tag, cls: cls.slice(0, 60) });
       }
-
-      return results.slice(0, 20);
+      return results.slice(0, 30);
     });
 
-    // ── Collect content per category ────────────────────────────────
-    const categories = [];
+    console.log('Nav candidates:', JSON.stringify(navCandidates.slice(0, 10)));
 
-    // Always get the initially visible content first
-    const initialContent = await extractPageContent(page);
-    if (initialContent.items.length > 0) {
-      categories.push({ source: 'initial', ...initialContent });
+    // ── Collect content: start with initial visible content ──
+    const categories = [];
+    const seenItems = new Set();
+
+    const initialItems = await extractItems(page);
+    if (initialItems.length > 0) {
+      initialItems.forEach(i => seenItems.add(i.name));
+      categories.push({ category: 'initial', items: initialItems });
     }
 
-    // Click through nav candidates
-    let clicked = 0;
+    // ── Click through nav candidates ──
     for (const nav of navCandidates.slice(0, max_categories)) {
       try {
-        // Try clicking
-        const el = page.locator(nav.selector).first();
-        await el.click({ timeout: 3000 });
-        await page.waitForTimeout(1200);
+        await page.evaluate((sel) => {
+          // Try to find and click the element
+          let el = document.querySelector(sel);
+          // If selector fails, find by text content
+          if (!el) {
+            const all = document.querySelectorAll('button, [role="tab"], li');
+            for (const e of all) {
+              if (e.innerText?.trim() === sel) { el = e; break; }
+            }
+          }
+          if (el) el.click();
+        }, nav.text); // pass text as fallback identifier
 
-        const content = await extractPageContent(page);
+        await page.waitForTimeout(1500);
 
-        // Only add if different from what we already have
-        const existingTexts = categories.flatMap(c => c.items.map(i => i.name));
-        const newItems = content.items.filter(i => !existingTexts.includes(i.name));
+        const items = await extractItems(page);
+        const newItems = items.filter(i => !seenItems.has(i.name));
 
         if (newItems.length > 0) {
-          categories.push({ category: nav.text, ...content, items: newItems });
-          clicked++;
+          newItems.forEach(i => seenItems.add(i.name));
+          categories.push({ category: nav.text, items: newItems });
+          console.log(`Category "${nav.text}": ${newItems.length} new items`);
         }
-      } catch (_) {}
+      } catch (e) {
+        console.log(`Click failed for "${nav.text}": ${e.message}`);
+      }
     }
+
+    // ── Extract all images ──
+    const images = await page.evaluate(() => {
+      return [...new Set(
+        Array.from(document.querySelectorAll('img'))
+          .map(i => i.src || i.dataset.src || '')
+          .filter(s => s.startsWith('http') && (
+            s.includes('cloudinary') || s.includes('cdn') || s.includes('imgix') ||
+            /\.(jpg|jpeg|png|webp)(\?|$)/i.test(s)
+          ))
+      )].slice(0, 60);
+    });
 
     await browser.close();
 
-    // Flatten all items
-    const allItems = categories.flatMap(c => c.items.map(i => ({ ...i, category: c.category || c.source })));
-    const allImages = [...new Set(categories.flatMap(c => c.images || []))];
+    const allItems = categories.flatMap(c =>
+      c.items.map(i => ({ ...i, category: c.category }))
+    );
 
     res.json({
       success: true,
@@ -117,58 +161,52 @@ app.post('/scrape', async (req, res) => {
       categoriesFound: categories.length,
       totalItems: allItems.length,
       items: allItems,
-      images: allImages,
-      raw: categories,
+      images,
     });
 
   } catch (err) {
     if (browser) await browser.close().catch(() => {});
+    console.error('Scrape error:', err.message);
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// ── Extract structured content from current page state ──────────────
-async function extractPageContent(page) {
+// ── Extract menu items from current page state ──────────────────────
+async function extractItems(page) {
   return page.evaluate(() => {
     const items = [];
-    const images = [];
-
-    // Extract text content
     const text = document.body.innerText;
-
-    // Try to find menu items: look for price patterns near text
     const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-    let currentItem = null;
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      const priceMatch = line.match(/^([\d,\.]+)\s*€\s*$/) || line.match(/€\s*([\d,\.]+)\s*$/);
+      // Price line: "7.00 €" or "€ 7.00" or "7,00€"
+      const priceMatch = line.match(/^([\d]{1,3}[,\.]?\d{0,2})\s*€/) ||
+                         line.match(/€\s*([\d]{1,3}[,\.]?\d{0,2})/) ||
+                         line.match(/^([\d]{1,3}[,\.]?\d{0,2})\s*euro/i);
 
-      if (priceMatch) {
-        // This line is a price — the previous non-empty line is likely the item name
-        if (currentItem) {
-          currentItem.price = priceMatch[1].replace(',', '.');
-          items.push(currentItem);
-          currentItem = null;
+      if (priceMatch && i > 0) {
+        // Find the name: go backwards to find the previous non-price, non-empty line
+        let nameIdx = i - 1;
+        while (nameIdx >= 0 && (
+          lines[nameIdx].match(/^\d+[,\.]?\d*\s*€/) ||
+          lines[nameIdx].match(/categoria/i) ||
+          lines[nameIdx].length < 2
+        )) nameIdx--;
+
+        if (nameIdx >= 0 && lines[nameIdx].length > 1 && lines[nameIdx].length < 100) {
+          const description = (nameIdx + 1 < i) ? lines[nameIdx + 1] : '';
+          items.push({
+            name: lines[nameIdx],
+            price: priceMatch[1].replace(',', '.'),
+            description: description.length < 200 ? description : '',
+          });
         }
-      } else if (line.length > 2 && line.length < 100 && !line.startsWith('categoria')) {
-        currentItem = { name: line, description: lines[i + 1] || '' };
       }
     }
 
-    // Extract image URLs (Cloudinary, CDN)
-    document.querySelectorAll('img').forEach(img => {
-      const src = img.src || img.dataset.src || '';
-      if (src.startsWith('http') && (
-        src.includes('cloudinary') || src.includes('cdn') || src.includes('imgix') ||
-        /\.(jpg|jpeg|png|webp)(\?|$)/i.test(src)
-      )) {
-        images.push(src);
-      }
-    });
-
-    return { items, images: [...new Set(images)].slice(0, 50), rawText: text.slice(0, 5000) };
+    return items;
   });
 }
 
-app.listen(PORT, () => console.log(`Playwright scraper listening on :${PORT}`));
+app.listen(PORT, () => console.log(`Playwright scraper on :${PORT}`));
